@@ -139,4 +139,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    # as ComfyUI runs every node: without it autograd keeps activations, VAE decodes run out of memory
+    # and fall back to tiles, and a tiled encode fails on ComfyUI's inference tensors
+    with torch.inference_mode():
+        main()
