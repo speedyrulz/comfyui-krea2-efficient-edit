@@ -113,6 +113,35 @@ KSampler + VAEDecode.
   different canvas.
 - Edits whose first steps show nothing (very subtle changes) run on the whole frame.
 
+## Edit Paste Back (any edit model, e.g. Qwen Image 2.1)
+
+A second node that does only the last step, for a finished edit from any model. It finds where
+the edit changed the picture, then pastes that region back into your source the same way as
+above: tone-matched, feathered border. Every pixel outside the box is exactly the original. It
+makes nothing faster, but it stops colour drift and small changes outside the edit. It does not need
+comfyui-krea2edit.
+
+Wire your source picture (the one you gave the edit, `image_1` on Qwen Image 2.1) into `source`
+and the edit's decoded output into `edited`.
+
+| input | what it does |
+|---|---|
+| `source` | the picture that went into the edit |
+| `edited` | the finished edit; a batch is fine, each image finds its own region |
+| `max_crop` | a changed box larger than this share of the frame is a whole-picture edit and comes back as it is (0.7) |
+| `align` | undo a shift of the whole picture (up to about 16 px at 1 megapixel) before comparing |
+
+The second output, `paste_mask`, shows where the edit was pasted (all zero when it came back as it
+is). The console logs the shift, the box and the decision for every image.
+
+- The edit must line up with the source. On Qwen Image 2.1, leave `custom_size` off so the canvas
+  comes from `image_1`; the docs warn that a canvas of another size can shift the edit. A small
+  whole-picture shift is undone by `align`; a zoom or a stretch is not.
+- An edit of another size but the same shape (e.g. rounded to a multiple of 32) is resized to the
+  source first, so you can also paste an edit made at a lower resolution into the full-size
+  original. A different shape is refused.
+- Edits too subtle to find (a slight smile) come back as they are.
+
 ## Licence
 
 Apache-2.0, the same as comfyui-krea2edit.

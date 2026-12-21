@@ -1,5 +1,6 @@
-"""Where an edit is going, read from the model's early prediction, and the paste-back
-(feather, tone match). (1, C, H, W) tensors in 0..1; torch only, no ComfyUI imports."""
+"""Where an edit is going, read from the model's early prediction or from a finished edit, and the
+paste-back (alignment, feather, tone match). (1, C, H, W) tensors in 0..1; torch only, no ComfyUI
+imports."""
 import math
 
 import torch
@@ -10,6 +11,7 @@ REGION_SIGMA, REGION_FLOOR, REGION_MULTIPLE, REGION_SEED, REGION_SPECK = 6, 20, 
 STRONG_FLOOR, STRONG_MULTIPLE, REGION_STRONG_SEED = 50, 8, 15
 BOX_PAD, BOX_GRID, BOX_MIN_SIDE, FEATHER = 96, 16, 256, 32
 GLOBAL_FRACTION = 0.7
+ALIGN_REACH, ALIGN_GAIN = 16, 0.9
 
 
 def gaussian(x, sigma):
@@ -167,11 +169,103 @@ def tone_matched(crop, source_crop, core_crop, scale, open_sides=(True, True, Tr
 
 def feather(box, height, width, scale, device=None):
     """1 inside the box, fading over its outer FEATHER px; an edge on the picture's
-    own edge does not fade."""
+    own edge does not fade. Exactly 0 outside the box, so nothing there changes."""
     span = FEATHER * scale
     inset = span // 2
     x0, y0, x1, y1 = box
     window = torch.zeros(1, 1, height, width, device=device)
     window[..., y0 + inset if y0 > 0 else 0:y1 - inset if y1 < height else height,
            x0 + inset if x0 > 0 else 0:x1 - inset if x1 < width else width] = 1
-    return gaussian(window, span / 5)
+    inside = torch.zeros_like(window)
+    inside[..., y0:y1, x0:x1] = 1
+    return (gaussian(window, span / 5) * inside).clamp(0, 1)
+
+
+def paste(source, crop, box, core, scale):
+    """`crop`, finished for `box`, tone-matched to `source` and pasted into it with a feathered
+    border: (image, alpha). Outside the box the image is `source`."""
+    height, width = source.shape[-2:]
+    x0, y0, x1, y1 = box
+    open_sides = (x0 > 0, y0 > 0, x1 < width, y1 < height)
+    crop = tone_matched(crop, source[..., y0:y1, x0:x1], core[..., y0:y1, x0:x1].to(crop.device), scale, open_sides)
+    pasted = source.clone()
+    pasted[..., y0:y1, x0:x1] = crop
+    alpha = feather(box, height, width, scale, source.device)
+    return (pasted * alpha + source * (1 - alpha)).clamp(0, 1), alpha
+
+
+def shift_score(edited, source, dy, dx, margin):
+    """How far apart the two are once `edited` is moved by (dy, dx): the median difference, so an
+    edit covering less than half the frame does not count."""
+    height, width = source.shape[-2:]
+    target = source[..., margin:height - margin, margin:width - margin]
+    moved = edited[..., margin + dy:height - margin + dy, margin + dx:width - margin + dx]
+    return float((moved - target).abs().median())
+
+
+def best_shift(edited, source, reach, around=(0, 0)):
+    """The (dy, dx) within `reach` px of `around` that lines `edited` up best with `source`."""
+    height, width = source.shape[-2:]
+    margin = reach + max(abs(around[0]), abs(around[1]))
+    if min(height, width) <= 2 * margin + 8:
+        return around
+    candidates = [(dy, dx) for dy in range(around[0] - reach, around[0] + reach + 1)
+                  for dx in range(around[1] - reach, around[1] + reach + 1)]
+    return min(candidates, key=lambda d: (shift_score(edited, source, *d, margin), abs(d[0]) + abs(d[1])))
+
+
+def shift_of(edited, source):
+    """How far the edit moved the whole picture, in px at full size: (dy, dx) such that
+    edited[y + dy, x + dx] lines up with source[y, x]. Searched up to ALIGN_REACH px (at 1 megapixel)
+    on a grey copy, coarse then fine. (0, 0) unless the shift is clearly better."""
+    height, width = source.shape[-2:]
+    scale = region_scale(height, width)
+    size = (max(1, height // scale), max(1, width // scale))
+    grey_edited = F.interpolate(edited.mean(1, keepdim=True), size=size, mode="area")
+    grey_source = F.interpolate(source.mean(1, keepdim=True), size=size, mode="area")
+    coarse = best_shift(F.avg_pool2d(grey_edited, 4), F.avg_pool2d(grey_source, 4), ALIGN_REACH // 4)
+    dy, dx = best_shift(grey_edited, grey_source, 3, (coarse[0] * 4, coarse[1] * 4))
+    margin = ALIGN_REACH + 4
+    if min(size) <= 2 * margin + 8 or (dy, dx) == (0, 0):
+        return 0, 0
+    if shift_score(grey_edited, grey_source, dy, dx, margin) > ALIGN_GAIN * shift_score(
+            grey_edited, grey_source, 0, 0, margin):
+        return 0, 0
+    return dy * scale, dx * scale
+
+
+def shifted(image, dy, dx, fill):
+    """`image` moved so that out[y, x] = image[y + dy, x + dx]; the strip it leaves comes from `fill`."""
+    if not dy and not dx:
+        return image
+    height, width = image.shape[-2:]
+    out = fill.clone()
+    out[..., max(0, -dy):height - max(0, dy), max(0, -dx):width - max(0, dx)] = \
+        image[..., max(0, dy):height + min(0, dy), max(0, dx):width + min(0, dx)]
+    return out
+
+
+def kept_outside(source, edited, max_crop=GLOBAL_FRACTION, align=True):
+    """A finished edit pasted back into its source where it changed it, so everything outside the
+    edited box is the source: (image, alpha, record). Both (1, C, H, W) at the same size.
+
+    With `align`, a whole-picture shift the edit made is undone first. When nothing changed, or the
+    box covers more than `max_crop` of the frame, `edited` comes back as it is and alpha is 0."""
+    height, width = source.shape[-2:]
+    record = {}
+    aligned = edited
+    if align:
+        dy, dx = shift_of(edited, source)
+        aligned = shifted(edited, dy, dx, source)
+        record["shift_xy"] = [dx, dy]
+    core, box, scale = find_region(aligned, source)
+    fraction = box_fraction(box, height, width)
+    record.update({"box": box, "box_fraction": round(fraction, 3)})
+    if box is None or fraction > max_crop:
+        record["decision"] = "no change found, edit kept as it is" if box is None else \
+            "box too large, edit kept as it is"
+        return edited, torch.zeros(1, 1, height, width, device=source.device), record
+    record["decision"] = "paste"
+    x0, y0, x1, y1 = box
+    image, alpha = paste(source, aligned[..., y0:y1, x0:x1], box, core, scale)
+    return image, alpha, record

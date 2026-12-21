@@ -102,3 +102,60 @@ def test_shadow_beside_the_edit_does_not_tint_it():
     core[:, :, 200:300, 200:300] = True
     matched = region.tone_matched(crop, source, core, 1)
     assert (matched - crop)[:, :, 230:270, 230:270].abs().max() < 0.01
+
+
+def moved_scene(dy, dx, height=768, width=1024):
+    """A source and the same scene moved, so that moved[y + dy, x + dx] == source[y, x]."""
+    big = scene(height + 64, width + 64, seed=3)
+    source = big[..., 32:32 + height, 32:32 + width]
+    moved = big[..., 32 - dy:32 - dy + height, 32 - dx:32 - dx + width]
+    return source.contiguous(), moved.contiguous()
+
+
+def test_shift_of_finds_a_moved_picture():
+    source, moved = moved_scene(6, -10)
+    assert region.shift_of(with_square(moved, 300, 400, 120), source) == (6, -10)
+
+
+def test_shift_of_an_unmoved_picture_is_zero():
+    source = scene()
+    assert region.shift_of(with_square(source, 300, 400, 120) + 0.02, source) == (0, 0)
+
+
+def test_shifted_lines_the_picture_up_and_fills_the_strip():
+    source, moved = moved_scene(6, -10)
+    back = region.shifted(moved, 6, -10, source)
+    assert torch.equal(back, source)
+
+
+def test_paste_back_keeps_the_source_outside_the_box():
+    source = scene()
+    edited = (with_square(source, 300, 400, 120) + 0.03).clamp(0, 1)
+    image, alpha, record = region.kept_outside(source, edited)
+    assert record["decision"] == "paste" and record["shift_xy"] == [0, 0]
+    x0, y0, x1, y1 = record["box"]
+    outside = torch.ones_like(alpha, dtype=torch.bool)
+    outside[..., y0:y1, x0:x1] = False
+    assert torch.equal(image.expand_as(source)[outside.expand_as(source)], source[outside.expand_as(source)])
+    # the edit's own +0.03 drift is taken out with the rest of the crop's
+    assert (image - torch.tensor([0.9, 0.1, 0.1]).view(1, 3, 1, 1))[:, :, 330:390, 430:490].abs().max() < 0.01
+    assert (image - source)[:, :, y0 + 2:y0 + 20, x0 + 40:x1 - 40].abs().mean() < 0.01
+
+
+def test_paste_back_undoes_a_shift_of_the_whole_picture():
+    source, moved = moved_scene(8, 8)
+    edited = with_square(moved, 308, 408, 120)
+    _, _, unaligned = region.kept_outside(source, edited, align=False)
+    image, _, record = region.kept_outside(source, edited)
+    assert unaligned["decision"] != "paste"
+    assert record["decision"] == "paste" and record["shift_xy"] == [8, 8] and record["box_fraction"] < 0.3
+    assert (image - source)[:, :, 600:700, 800:900].abs().max() == 0
+    assert (image - torch.tensor([0.9, 0.1, 0.1]).view(1, 3, 1, 1))[:, :, 330:390, 430:490].abs().max() < 0.02
+
+
+def test_paste_back_keeps_a_whole_picture_edit_as_it_is():
+    source = scene()
+    edited = scene(seed=1)
+    image, alpha, record = region.kept_outside(source, edited)
+    assert record["decision"] == "box too large, edit kept as it is"
+    assert torch.equal(image, edited) and not alpha.any()

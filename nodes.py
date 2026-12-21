@@ -10,12 +10,13 @@ import json
 import time
 
 import torch
+import torch.nn.functional as F
 
 import comfy.model_management
 import comfy.sample
 import comfy.samplers
 
-from .region import GLOBAL_FRACTION, box_fraction, feather, find_region, tone_matched
+from .region import GLOBAL_FRACTION, box_fraction, find_region, kept_outside, paste
 
 SPATIAL = 8
 LOG = "[krea2-efficient-edit]"
@@ -165,14 +166,69 @@ class Run:
                              self.ref_boost, self.ref_boost_a)
         result = self.sample(patched, crop_latent, first_steps, None, False)
         crop = as_chw(decode(self.vae, result), device).clamp(0, 1)
-        open_sides = (x0 > 0, y0 > 0, x1 < self.width, y1 < self.height)
-        crop = tone_matched(crop, source[..., y0:y1, x0:x1], core[..., y0:y1, x0:x1].to(device), scale, open_sides)
-        pasted = source.clone()
-        pasted[..., y0:y1, x0:x1] = crop
-        alpha = feather(box, self.height, self.width, scale, device)
-        image = (pasted * alpha + source * (1 - alpha)).clamp(0, 1).movedim(1, -1)
-        return image, alpha[0], record
+        image, alpha = paste(source, crop, box, core, scale)
+        return image.movedim(1, -1), alpha[0], record
 
 
-NODE_CLASS_MAPPINGS = {"Krea2EfficientEdit": Krea2EfficientEdit}
-NODE_DISPLAY_NAME_MAPPINGS = {"Krea2EfficientEdit": "Krea 2 Efficient Edit"}
+ASPECT_TOLERANCE = 0.03
+
+
+def at_size(edited, height, width):
+    """`edited` (1, C, h, w) brought to the source's size; the shapes must match."""
+    if edited.shape[-2:] == (height, width):
+        return edited
+    edited_height, edited_width = edited.shape[-2:]
+    if abs(edited_width / edited_height - width / height) > ASPECT_TOLERANCE * width / height:
+        raise ValueError(
+            f"Edit Paste Back: the edit is {edited_width}x{edited_height} and the source {width}x{height}, a "
+            f"different shape. Make the edit at the source's size (on Qwen Image 2.1, custom_size off, so the "
+            f"canvas comes from image_1) and give this node the same picture you gave the edit.")
+    return F.interpolate(edited, size=(height, width), mode="bicubic", antialias=True).clamp(0, 1)
+
+
+class EditPasteBack:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "source": ("IMAGE", {"tooltip": "the picture that went into the edit (image_1 on Qwen Image 2.1)"}),
+                "edited": ("IMAGE", {"tooltip": "the finished edit, from any model; a batch is fine"}),
+                "max_crop": ("FLOAT", {"default": GLOBAL_FRACTION, "min": 0.1, "max": 1.0, "step": 0.05, "tooltip": (
+                    "a changed box larger than this share of the frame is a whole-picture edit (a relight, a new "
+                    "background): the edit comes back as it is")}),
+                "align": ("BOOLEAN", {"default": True, "tooltip": (
+                    "undo a shift of the whole picture (up to about 16 px at 1 megapixel) before comparing, so "
+                    "a model that nudges the frame does not mark everything as changed")}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "MASK")
+    RETURN_NAMES = ("image", "paste_mask")
+    OUTPUT_TOOLTIPS = ("the source with only the edited region taken from the edit",
+                       "where the edit was pasted (all 0 when the edit came back as it is)")
+    FUNCTION = "paste_back"
+    CATEGORY = "image/edit"
+    DESCRIPTION = ("Pastes a finished edit back into its source where it changed it, tone-matched with a feathered "
+                   "border, so every pixel outside the edited box is the original. Works with any edit model, "
+                   "e.g. Qwen Image 2.1.")
+
+    def paste_back(self, source, edited, max_crop, align):
+        device = comfy.model_management.get_torch_device()
+        height, width = source.shape[1:3]
+        images, masks = [], []
+        for index in range(edited.shape[0]):
+            original = as_chw(source[min(index, source.shape[0] - 1):][:1, ..., :3], device).float()
+            result = at_size(as_chw(edited[index:index + 1, ..., :3], device).float(), height, width)
+            started = time.perf_counter()
+            image, alpha, record = kept_outside(original, result, max_crop, align)
+            record.update({"index": index, "seconds": round(time.perf_counter() - started, 2)})
+            if tuple(edited.shape[1:3]) != (height, width):
+                record["resized_from"] = [edited.shape[2], edited.shape[1]]
+            print(f"{LOG} paste back {json.dumps(record)}", flush=True)
+            images.append(image.clamp(0, 1).movedim(1, -1).cpu())
+            masks.append(alpha[0].cpu())
+        return torch.cat(images), torch.cat(masks)
+
+
+NODE_CLASS_MAPPINGS = {"Krea2EfficientEdit": Krea2EfficientEdit, "EditPasteBack": EditPasteBack}
+NODE_DISPLAY_NAME_MAPPINGS = {"Krea2EfficientEdit": "Krea 2 Efficient Edit", "EditPasteBack": "Edit Paste Back"}
