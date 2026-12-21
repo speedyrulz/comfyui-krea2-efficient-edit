@@ -12,6 +12,7 @@ STRONG_FLOOR, STRONG_MULTIPLE, REGION_STRONG_SEED = 50, 8, 15
 BOX_PAD, BOX_GRID, BOX_MIN_SIDE, FEATHER = 96, 16, 256, 32
 GLOBAL_FRACTION = 0.7
 ALIGN_REACH, ALIGN_GAIN = 16, 0.9
+ALIGN_ZOOM, ALIGN_ZOOM_STEP, ZOOM_GAIN = 0.02, 0.0025, 0.95
 
 
 def gaussian(x, sigma):
@@ -203,10 +204,11 @@ def shift_score(edited, source, dy, dx, margin):
     return float((moved - target).abs().median())
 
 
-def best_shift(edited, source, reach, around=(0, 0)):
-    """The (dy, dx) within `reach` px of `around` that lines `edited` up best with `source`."""
+def best_shift(edited, source, reach, around=(0, 0), border=0):
+    """The (dy, dx) within `reach` px of `around` that lines `edited` up best with `source`,
+    leaving out `border` px more at the edges."""
     height, width = source.shape[-2:]
-    margin = reach + max(abs(around[0]), abs(around[1]))
+    margin = reach + max(abs(around[0]), abs(around[1])) + border
     if min(height, width) <= 2 * margin + 8:
         return around
     candidates = [(dy, dx) for dy in range(around[0] - reach, around[0] + reach + 1)
@@ -214,24 +216,72 @@ def best_shift(edited, source, reach, around=(0, 0)):
     return min(candidates, key=lambda d: (shift_score(edited, source, *d, margin), abs(d[0]) + abs(d[1])))
 
 
-def shift_of(edited, source):
-    """How far the edit moved the whole picture, in px at full size: (dy, dx) such that
-    edited[y + dy, x + dx] lines up with source[y, x]. Searched up to ALIGN_REACH px (at 1 megapixel)
-    on a grey copy, coarse then fine. (0, 0) unless the shift is clearly better."""
+def zoomed(image, zoom, dy=0.0, dx=0.0, fill=None):
+    """`image` resampled so that out[p] = image[zoom * (p - centre) + centre + (dy, dx)], in px.
+    Where that falls outside the picture, `fill` (or the nearest edge pixel)."""
+    height, width = image.shape[-2:]
+    theta = torch.tensor([[zoom, 0, 2 * dx / width], [0, zoom, 2 * dy / height]], dtype=image.dtype,
+                         device=image.device)[None].expand(image.shape[0], 2, 3)
+    grid = F.affine_grid(theta, list(image.shape), align_corners=False)
+    out = F.grid_sample(image, grid, mode="bilinear", padding_mode="border", align_corners=False)
+    if fill is not None:
+        out = torch.where((grid.abs() <= 1).all(-1)[:, None], out, fill)
+    return out
+
+
+def alignment_of(edited, source):
+    """How the edit moved and scaled the whole picture: (zoom, dy, dx), dy and dx in px at full size,
+    such that zoomed(edited, zoom, dy, dx) lines up with source. Searched on a grey copy of about
+    1 megapixel: zooms within ALIGN_ZOOM and shifts within ALIGN_REACH px at a quarter of that,
+    then refined around the best. (1, 0, 0) unless the match is clearly better; with zoom 1 the
+    shift is whole px."""
     height, width = source.shape[-2:]
     scale = region_scale(height, width)
     size = (max(1, height // scale), max(1, width // scale))
     grey_edited = F.interpolate(edited.mean(1, keepdim=True), size=size, mode="area")
     grey_source = F.interpolate(source.mean(1, keepdim=True), size=size, mode="area")
-    coarse = best_shift(F.avg_pool2d(grey_edited, 4), F.avg_pool2d(grey_source, 4), ALIGN_REACH // 4)
-    dy, dx = best_shift(grey_edited, grey_source, 3, (coarse[0] * 4, coarse[1] * 4))
-    margin = ALIGN_REACH + 4
-    if min(size) <= 2 * margin + 8 or (dy, dx) == (0, 0):
-        return 0, 0
-    if shift_score(grey_edited, grey_source, dy, dx, margin) > ALIGN_GAIN * shift_score(
-            grey_edited, grey_source, 0, 0, margin):
-        return 0, 0
-    return dy * scale, dx * scale
+    small_source = F.avg_pool2d(grey_source, 4)
+    border = math.ceil(ALIGN_ZOOM * max(size) / 2)
+    margin = ALIGN_REACH + 4 + border
+    if min(size) <= 2 * margin + 8:
+        return 1.0, 0, 0
+
+    def warped(zoom):
+        return grey_edited if zoom == 1 else zoomed(grey_edited, zoom)
+
+    steps = round(ALIGN_ZOOM / ALIGN_ZOOM_STEP)
+    coarse = []
+    for zoom in (1 + ALIGN_ZOOM_STEP * k for k in range(-steps, steps + 1)):
+        small = F.avg_pool2d(warped(zoom), 4)
+        dy, dx = best_shift(small, small_source, ALIGN_REACH // 4, border=border // 4 + 1)
+        coarse.append((shift_score(small, small_source, dy, dx, (ALIGN_REACH + border) // 4 + 1), zoom, dy, dx))
+    _, coarse_zoom, coarse_dy, coarse_dx = min(coarse, key=lambda c: (c[0], abs(c[1] - 1)))
+
+    def refined(zoom, around):
+        image = warped(zoom)
+        dy, dx = best_shift(image, grey_source, 3, (around[0] * 4, around[1] * 4), border=border)
+        return shift_score(image, grey_source, dy, dx, margin), zoom, dy, dx
+
+    plain = refined(1.0, next(c for c in coarse if c[1] == 1)[2:])
+    fine = [refined(zoom, (coarse_dy, coarse_dx)) for zoom in
+            (coarse_zoom + ALIGN_ZOOM_STEP / 2 * k for k in range(-2, 3)) if abs(zoom - 1) > 1e-9]
+    best = min(fine, key=lambda f: f[0], default=plain)
+    # resampling blurs a little, which alone makes a match look better: a zoom has to beat the
+    # best plain shift clearly
+    score, zoom, dy, dx = best if best[0] < ZOOM_GAIN * plain[0] else plain
+    if (zoom, dy, dx) == (1.0, 0, 0) or score > ALIGN_GAIN * shift_score(grey_edited, grey_source, 0, 0, margin):
+        return 1.0, 0, 0
+    if zoom == 1.0:
+        return 1.0, dy * scale, dx * scale
+    # a shift found after zooming is a shift of zoom times as many px in the edit
+    return zoom, zoom * dy * height / size[0], zoom * dx * width / size[1]
+
+
+def aligned(edited, source, zoom, dy, dx):
+    """`edited` moved and scaled onto `source`; what that uncovers comes from `source`."""
+    if zoom == 1.0 and float(dy).is_integer() and float(dx).is_integer():
+        return shifted(edited, int(dy), int(dx), source)
+    return zoomed(edited, zoom, dy, dx, source)
 
 
 def shifted(image, dy, dx, fill):
@@ -249,16 +299,18 @@ def kept_outside(source, edited, max_crop=GLOBAL_FRACTION, align=True):
     """A finished edit pasted back into its source where it changed it, so everything outside the
     edited box is the source: (image, alpha, record). Both (1, C, H, W) at the same size.
 
-    With `align`, a whole-picture shift the edit made is undone first. When nothing changed, or the
-    box covers more than `max_crop` of the frame, `edited` comes back as it is and alpha is 0."""
+    With `align`, a slight zoom or shift of the whole picture the edit made is undone first. When
+    nothing changed, or the box covers more than `max_crop` of the frame, `edited` comes back as it
+    is and alpha is 0."""
     height, width = source.shape[-2:]
     record = {}
-    aligned = edited
     if align:
-        dy, dx = shift_of(edited, source)
-        aligned = shifted(edited, dy, dx, source)
-        record["shift_xy"] = [dx, dy]
-    core, box, scale = find_region(aligned, source)
+        zoom, dy, dx = alignment_of(edited, source)
+        edited_aligned = aligned(edited, source, zoom, dy, dx)
+        record.update({"zoom": round(zoom, 5), "shift_xy": [round(dx, 1), round(dy, 1)]})
+    else:
+        edited_aligned = edited
+    core, box, scale = find_region(edited_aligned, source)
     fraction = box_fraction(box, height, width)
     record.update({"box": box, "box_fraction": round(fraction, 3)})
     if box is None or fraction > max_crop:
@@ -267,5 +319,5 @@ def kept_outside(source, edited, max_crop=GLOBAL_FRACTION, align=True):
         return edited, torch.zeros(1, 1, height, width, device=source.device), record
     record["decision"] = "paste"
     x0, y0, x1, y1 = box
-    image, alpha = paste(source, aligned[..., y0:y1, x0:x1], box, core, scale)
+    image, alpha = paste(source, edited_aligned[..., y0:y1, x0:x1], box, core, scale)
     return image, alpha, record

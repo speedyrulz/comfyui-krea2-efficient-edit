@@ -197,8 +197,8 @@ class EditPasteBack:
                     "a changed box larger than this share of the frame is a whole-picture edit (a relight, a new "
                     "background): the edit comes back as it is")}),
                 "align": ("BOOLEAN", {"default": True, "tooltip": (
-                    "undo a shift of the whole picture (up to about 16 px at 1 megapixel) before comparing, so "
-                    "a model that nudges the frame does not mark everything as changed")}),
+                    "undo a slight zoom (up to 2%) or shift (up to about 16 px at 1 megapixel) of the whole picture "
+                    "before comparing, so a model that nudges the frame does not mark everything as changed")}),
             },
         }
 

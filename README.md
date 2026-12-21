@@ -129,23 +129,24 @@ and the edit's decoded output into `edited`.
 | `source` | the picture that went into the edit |
 | `edited` | the finished edit; a batch is fine, each image finds its own region |
 | `max_crop` | a changed box larger than this share of the frame is a whole-picture edit and comes back as it is (0.7) |
-| `align` | undo a shift of the whole picture (up to about 16 px at 1 megapixel) before comparing |
+| `align` | undo a slight zoom (up to 2%) or shift (up to about 16 px at 1 megapixel) of the whole picture before comparing |
 
 The second output, `paste_mask`, shows where the edit was pasted (all zero when it came back as it
-is). The console logs the shift, the box and the decision for every image.
+is). The console logs the zoom, the shift, the box and the decision for every image.
 
 - The edit must line up with the source. On Qwen Image 2.1, leave `custom_size` off so the canvas
-  comes from `image_1`; the docs warn that a canvas of another size can shift the edit. A small
-  whole-picture shift is undone by `align`; a zoom or a stretch is not.
+  comes from `image_1`; the docs warn that a canvas of another size can shift the edit. A slight
+  zoom or shift of the whole picture is undone by `align` (the edit is resampled only when that
+  clearly lines it up better); a stretch or a rotation is not.
 - An edit of another size but the same shape (e.g. rounded to a multiple of 32) is resized to the
   source first, so you can also paste an edit made at a lower resolution into the full-size
   original. A different shape is refused.
 - Edits too subtle to find (a slight smile) come back as they are. So do small edits on a small
   subject: a hat on a distant passer-by is under the size the region finder looks for.
-- Qwen Image 2.1 sometimes moves the whole picture slightly. On a test with Turbo at 1024x768,
-  three of four local edits kept the frame in place and pasted back cleanly. The fourth zoomed by
-  about 0.5% and shifted 2 px; `align` undoes only the shift, so the whole frame then reads as
-  changed a little.
+- Qwen Image 2.1 often zooms the whole picture very slightly. On a test with Turbo at 1024x768,
+  three of four local edits were zoomed by 0.25-0.75% and shifted 1-3 px, which `align` undoes.
+  The same test's hat on a distant passer-by was still not found: Qwen re-renders the whole street
+  a little, and that changes the picture more than the hat does.
 
 ## Licence
 
