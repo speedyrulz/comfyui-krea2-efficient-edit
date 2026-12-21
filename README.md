@@ -120,6 +120,14 @@ Qwen Image 2.1 support (no other node pack needed). It replaces Text Encode Qwen
 the sampler and VAE Decode: wire the model (after Qwen Image 2.1 Cache if you use it), the
 Qwen3-VL text encoder, the VAE and your picture into it, and write the prompt on the node.
 
+Example: `example_workflows/qwen21_efficient_edit.json`, for Turbo. It loads the same weights as
+ComfyUI's Qwen Image 2.1 Turbo edit template (`qwen_image_2.1_turbo_int8_convrot`,
+`qwen3vl_8b_int8_convrot`, `qwen_image_2.1_vae_bf16`), with links to download them. It scales your
+picture to 1 megapixel on the 32 px grid, and takes Turbo's schedule from Manual Sigmas. The Load
+Image mask goes to the node's `mask`: open the picture in the Mask Editor and paint roughly over
+what should change, or leave it unpainted to let the node find the region. A preview shows where
+the edit was pasted. For the base model, delete Manual Sigmas and set 25 steps.
+
 The prompt is encoded once, with the whole picture. If the edit is local, the remaining steps run
 on the crop with its own prefix cache, and the reference latent is cut to the same box
 (`crop_encode` = `reuse`): Text Encode Qwen Image 2.1 drops the vision tokens once a reference
