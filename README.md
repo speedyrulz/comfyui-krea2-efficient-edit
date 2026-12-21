@@ -150,6 +150,10 @@ The search misses thin or very small edits, such as recolouring a bicycle's fram
 run on the whole frame. Paint a `mask` over them instead. With a mask the node also skips the
 preview decode after the first steps.
 
+The node shows live previews and step progress the way KSampler does, using ComfyUI's preview
+method setting (Latent2RGB by default, TAESD with `taeqi2_1_decoder` in `models/vae_approx`).
+During the crop steps the preview is the whole frame, with the crop's progress in its box.
+
 Every box is on a 32 px grid, as Qwen's reference images are. The output is the input cut to a
 multiple of 32 px. Transparent (RGBA) edits are not supported: the result is RGB.
 
