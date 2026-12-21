@@ -1,5 +1,6 @@
-"""Where an edit is going, read from the model's early prediction, and the paste-back
-(feather, tone match). (1, C, H, W) tensors in 0..1; torch only, no ComfyUI imports."""
+"""Where an edit is going, read from the model's early prediction or from a finished edit, and the
+paste-back (alignment, feather, tone match). (1, C, H, W) tensors in 0..1; torch only, no ComfyUI
+imports."""
 import math
 
 import torch
@@ -10,6 +11,8 @@ REGION_SIGMA, REGION_FLOOR, REGION_MULTIPLE, REGION_SEED, REGION_SPECK = 6, 20, 
 STRONG_FLOOR, STRONG_MULTIPLE, REGION_STRONG_SEED = 50, 8, 15
 BOX_PAD, BOX_GRID, BOX_MIN_SIDE, FEATHER = 96, 16, 256, 32
 GLOBAL_FRACTION = 0.7
+ALIGN_REACH, ALIGN_GAIN = 16, 0.9
+ALIGN_ZOOM, ALIGN_ZOOM_STEP, ZOOM_GAIN = 0.02, 0.0025, 0.95
 
 
 def gaussian(x, sigma):
@@ -99,15 +102,32 @@ def find_region(prediction, source):
     core = changed(prediction, source)
     box = box_of(core)
     if scale > 1:
-        small_height, small_width = core.shape[-2:]
+        box = full_size_box(box, core.shape[-2:], scale, height, width)
         core = F.interpolate(core.float(), size=(height, width), mode="nearest") > 0.5
-        if box:
-            # An edge on the small copy's own edge is the frame's edge. Scaled up, it can fall a few px
-            # short of it (the frame need not divide by the scale) and off the 8 px latent grid.
-            x0, y0, x1, y1 = box
-            box = [x0 * scale, y0 * scale, width if x1 == small_width else x1 * scale,
-                   height if y1 == small_height else y1 * scale]
     return core, box, scale
+
+
+def full_size_box(box, small_size, scale, height, width):
+    """A box found on the copy `scale` times smaller, at full size."""
+    if not box:
+        return box
+    # An edge on the small copy's own edge is the frame's edge. Scaled up, it can fall a few px
+    # short of it (the frame need not divide by the scale) and off the 8 px latent grid.
+    x0, y0, x1, y1 = box
+    return [x0 * scale, y0 * scale, width if x1 == small_size[1] else x1 * scale,
+            height if y1 == small_size[0] else y1 * scale]
+
+
+def masked_region(mask):
+    """Region and box from a painted mask (1, 1, H, W): the region is where the mask is over 0.5, the
+    box padded and on the grid as find_region's. The box is None when nothing is painted."""
+    height, width = mask.shape[-2:]
+    scale = region_scale(height, width)
+    core = mask > 0.5
+    if scale == 1:
+        return core, box_of(core), scale
+    small = F.interpolate(core.float(), size=(height // scale, width // scale), mode="area") > 0
+    return core, full_size_box(box_of(small), small.shape[-2:], scale, height, width), scale
 
 
 def box_fraction(box, height, width):
@@ -167,11 +187,158 @@ def tone_matched(crop, source_crop, core_crop, scale, open_sides=(True, True, Tr
 
 def feather(box, height, width, scale, device=None):
     """1 inside the box, fading over its outer FEATHER px; an edge on the picture's
-    own edge does not fade."""
+    own edge does not fade. Exactly 0 outside the box, so nothing there changes."""
     span = FEATHER * scale
     inset = span // 2
     x0, y0, x1, y1 = box
     window = torch.zeros(1, 1, height, width, device=device)
     window[..., y0 + inset if y0 > 0 else 0:y1 - inset if y1 < height else height,
            x0 + inset if x0 > 0 else 0:x1 - inset if x1 < width else width] = 1
-    return gaussian(window, span / 5)
+    inside = torch.zeros_like(window)
+    inside[..., y0:y1, x0:x1] = 1
+    return (gaussian(window, span / 5) * inside).clamp(0, 1)
+
+
+def paste(source, crop, box, core, scale):
+    """`crop`, finished for `box`, tone-matched to `source` and pasted into it with a feathered
+    border: (image, alpha). Outside the box the image is `source`."""
+    height, width = source.shape[-2:]
+    x0, y0, x1, y1 = box
+    open_sides = (x0 > 0, y0 > 0, x1 < width, y1 < height)
+    crop = tone_matched(crop, source[..., y0:y1, x0:x1], core[..., y0:y1, x0:x1].to(crop.device), scale, open_sides)
+    pasted = source.clone()
+    pasted[..., y0:y1, x0:x1] = crop
+    alpha = feather(box, height, width, scale, source.device)
+    return (pasted * alpha + source * (1 - alpha)).clamp(0, 1), alpha
+
+
+def shift_score(edited, source, dy, dx, margin):
+    """How far apart the two are once `edited` is moved by (dy, dx): the median difference, so an
+    edit covering less than half the frame does not count."""
+    height, width = source.shape[-2:]
+    target = source[..., margin:height - margin, margin:width - margin]
+    moved = edited[..., margin + dy:height - margin + dy, margin + dx:width - margin + dx]
+    return float((moved - target).abs().median())
+
+
+def best_shift(edited, source, reach, around=(0, 0), border=0):
+    """The (dy, dx) within `reach` px of `around` that lines `edited` up best with `source`,
+    leaving out `border` px more at the edges."""
+    height, width = source.shape[-2:]
+    margin = reach + max(abs(around[0]), abs(around[1])) + border
+    if min(height, width) <= 2 * margin + 8:
+        return around
+    candidates = [(dy, dx) for dy in range(around[0] - reach, around[0] + reach + 1)
+                  for dx in range(around[1] - reach, around[1] + reach + 1)]
+    return min(candidates, key=lambda d: (shift_score(edited, source, *d, margin), abs(d[0]) + abs(d[1])))
+
+
+def zoomed(image, zoom, dy=0.0, dx=0.0, fill=None):
+    """`image` resampled so that out[p] = image[zoom * (p - centre) + centre + (dy, dx)], in px.
+    Where that falls outside the picture, `fill` (or the nearest edge pixel)."""
+    height, width = image.shape[-2:]
+    theta = torch.tensor([[zoom, 0, 2 * dx / width], [0, zoom, 2 * dy / height]], dtype=image.dtype,
+                         device=image.device)[None].expand(image.shape[0], 2, 3)
+    grid = F.affine_grid(theta, list(image.shape), align_corners=False)
+    out = F.grid_sample(image, grid, mode="bilinear", padding_mode="border", align_corners=False)
+    if fill is not None:
+        out = torch.where((grid.abs() <= 1).all(-1)[:, None], out, fill)
+    return out
+
+
+def alignment_of(edited, source):
+    """How the edit moved and scaled the whole picture: (zoom, dy, dx), dy and dx in px at full size,
+    such that zoomed(edited, zoom, dy, dx) lines up with source. Searched on a grey copy of about
+    1 megapixel: zooms within ALIGN_ZOOM and shifts within ALIGN_REACH px at a quarter of that,
+    then refined around the best. (1, 0, 0) unless the match is clearly better; with zoom 1 the
+    shift is whole px."""
+    height, width = source.shape[-2:]
+    scale = region_scale(height, width)
+    size = (max(1, height // scale), max(1, width // scale))
+    grey_edited = F.interpolate(edited.mean(1, keepdim=True), size=size, mode="area")
+    grey_source = F.interpolate(source.mean(1, keepdim=True), size=size, mode="area")
+    small_source = F.avg_pool2d(grey_source, 4)
+    border = math.ceil(ALIGN_ZOOM * max(size) / 2)
+    margin = ALIGN_REACH + 4 + border
+    if min(size) <= 2 * margin + 8:
+        return 1.0, 0, 0
+
+    def warped(zoom):
+        return grey_edited if zoom == 1 else zoomed(grey_edited, zoom)
+
+    steps = round(ALIGN_ZOOM / ALIGN_ZOOM_STEP)
+    coarse = []
+    for zoom in (1 + ALIGN_ZOOM_STEP * k for k in range(-steps, steps + 1)):
+        small = F.avg_pool2d(warped(zoom), 4)
+        dy, dx = best_shift(small, small_source, ALIGN_REACH // 4, border=border // 4 + 1)
+        coarse.append((shift_score(small, small_source, dy, dx, (ALIGN_REACH + border) // 4 + 1), zoom, dy, dx))
+    _, coarse_zoom, coarse_dy, coarse_dx = min(coarse, key=lambda c: (c[0], abs(c[1] - 1)))
+
+    def refined(zoom, around):
+        image = warped(zoom)
+        dy, dx = best_shift(image, grey_source, 3, (around[0] * 4, around[1] * 4), border=border)
+        return shift_score(image, grey_source, dy, dx, margin), zoom, dy, dx
+
+    plain = refined(1.0, next(c for c in coarse if c[1] == 1)[2:])
+    fine = [refined(zoom, (coarse_dy, coarse_dx)) for zoom in
+            (coarse_zoom + ALIGN_ZOOM_STEP / 2 * k for k in range(-2, 3)) if abs(zoom - 1) > 1e-9]
+    best = min(fine, key=lambda f: f[0], default=plain)
+    # resampling blurs a little, which alone makes a match look better: a zoom has to beat the
+    # best plain shift clearly
+    score, zoom, dy, dx = best if best[0] < ZOOM_GAIN * plain[0] else plain
+    if (zoom, dy, dx) == (1.0, 0, 0) or score > ALIGN_GAIN * shift_score(grey_edited, grey_source, 0, 0, margin):
+        return 1.0, 0, 0
+    if zoom == 1.0:
+        return 1.0, dy * scale, dx * scale
+    # a shift found after zooming is a shift of zoom times as many px in the edit
+    return zoom, zoom * dy * height / size[0], zoom * dx * width / size[1]
+
+
+def aligned(edited, source, zoom, dy, dx):
+    """`edited` moved and scaled onto `source`; what that uncovers comes from `source`."""
+    if zoom == 1.0 and float(dy).is_integer() and float(dx).is_integer():
+        return shifted(edited, int(dy), int(dx), source)
+    return zoomed(edited, zoom, dy, dx, source)
+
+
+def shifted(image, dy, dx, fill):
+    """`image` moved so that out[y, x] = image[y + dy, x + dx]; the strip it leaves comes from `fill`."""
+    if not dy and not dx:
+        return image
+    height, width = image.shape[-2:]
+    out = fill.clone()
+    out[..., max(0, -dy):height - max(0, dy), max(0, -dx):width - max(0, dx)] = \
+        image[..., max(0, dy):height + min(0, dy), max(0, dx):width + min(0, dx)]
+    return out
+
+
+def kept_outside(source, edited, max_crop=GLOBAL_FRACTION, align=True, mask=None):
+    """A finished edit pasted back into its source where it changed it, so everything outside the
+    edited box is the source: (image, alpha, record). Both (1, C, H, W) at the same size.
+
+    With `align`, a slight zoom or shift of the whole picture the edit made is undone first. When
+    nothing changed, or the box covers more than `max_crop` of the frame, `edited` comes back as it
+    is and alpha is 0. A `mask` (1, 1, H, W) with anything painted on it gives the region instead,
+    whatever its size."""
+    height, width = source.shape[-2:]
+    record = {}
+    if align:
+        zoom, dy, dx = alignment_of(edited, source)
+        edited_aligned = aligned(edited, source, zoom, dy, dx)
+        record.update({"zoom": round(zoom, 5), "shift_xy": [round(dx, 1), round(dy, 1)]})
+    else:
+        edited_aligned = edited
+    core, box, scale = masked_region(mask) if mask is not None else (None, None, 1)
+    record["region"] = "mask" if box is not None else "found"
+    if box is None:
+        core, box, scale = find_region(edited_aligned, source)
+    fraction = box_fraction(box, height, width)
+    record.update({"box": box, "box_fraction": round(fraction, 3)})
+    if box is None or (fraction > max_crop and record["region"] == "found"):
+        record["decision"] = "no change found, edit kept as it is" if box is None else \
+            "box too large, edit kept as it is"
+        return edited, torch.zeros(1, 1, height, width, device=source.device), record
+    record["decision"] = "paste"
+    x0, y0, x1, y1 = box
+    image, alpha = paste(source, edited_aligned[..., y0:y1, x0:x1], box, core, scale)
+    return image, alpha, record

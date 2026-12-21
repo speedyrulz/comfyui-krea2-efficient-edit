@@ -102,3 +102,132 @@ def test_shadow_beside_the_edit_does_not_tint_it():
     core[:, :, 200:300, 200:300] = True
     matched = region.tone_matched(crop, source, core, 1)
     assert (matched - crop)[:, :, 230:270, 230:270].abs().max() < 0.01
+
+
+def moved_scene(dy, dx, height=768, width=1024):
+    """A source and the same scene moved, so that moved[y + dy, x + dx] == source[y, x]."""
+    big = scene(height + 64, width + 64, seed=3)
+    source = big[..., 32:32 + height, 32:32 + width]
+    moved = big[..., 32 - dy:32 - dy + height, 32 - dx:32 - dx + width]
+    return source.contiguous(), moved.contiguous()
+
+
+def test_alignment_finds_a_moved_picture():
+    source, moved = moved_scene(6, -10)
+    assert region.alignment_of(with_square(moved, 300, 400, 120), source) == (1.0, 6, -10)
+
+
+def test_alignment_of_an_unmoved_picture_is_none():
+    source = scene()
+    assert region.alignment_of(with_square(source, 300, 400, 120) + 0.02, source) == (1.0, 0, 0)
+
+
+def zoomed_scene(zoom, dy=0.0, dx=0.0):
+    """A source and the same scene scaled by 1/zoom and moved, cut from a larger picture so its
+    edges are real: zoomed(edited, zoom, dy, dx) lines up with the source."""
+    big = scene(768 + 128, 1024 + 128, seed=4)
+    source = big[..., 64:64 + 768, 64:64 + 1024].contiguous()
+    # edited[q] = source[(q - c - (dy, dx) * ...)]: build it by resampling the big picture
+    height, width = 768, 1024
+    theta = torch.tensor([[[1 / zoom * width / (width + 128), 0, -dx / zoom * 2 / (width + 128)],
+                           [0, 1 / zoom * height / (height + 128), -dy / zoom * 2 / (height + 128)]]])
+    grid = torch.nn.functional.affine_grid(theta, [1, 3, height, width], align_corners=False)
+    edited = torch.nn.functional.grid_sample(big, grid, mode="bicubic", padding_mode="border", align_corners=False)
+    return source, edited.clamp(0, 1)
+
+
+def test_alignment_finds_a_slight_zoom():
+    source, edited = zoomed_scene(1.01, 3, -2)
+    zoom, dy, dx = region.alignment_of(edited, source)
+    assert abs(zoom - 1.01) <= region.ALIGN_ZOOM_STEP and abs(dy - 3) <= 1.5 and abs(dx + 2) <= 1.5
+    back = region.aligned(edited, source, zoom, dy, dx)
+    assert (back - source)[..., 40:-40, 40:-40].abs().mean() < (edited - source)[..., 40:-40, 40:-40].abs().mean() / 4
+
+
+def test_shifted_lines_the_picture_up_and_fills_the_strip():
+    source, moved = moved_scene(6, -10)
+    back = region.shifted(moved, 6, -10, source)
+    assert torch.equal(back, source)
+
+
+def test_paste_back_keeps_the_source_outside_the_box():
+    source = scene()
+    edited = (with_square(source, 300, 400, 120) + 0.03).clamp(0, 1)
+    image, alpha, record = region.kept_outside(source, edited)
+    assert record["decision"] == "paste" and record["shift_xy"] == [0, 0]
+    x0, y0, x1, y1 = record["box"]
+    outside = torch.ones_like(alpha, dtype=torch.bool)
+    outside[..., y0:y1, x0:x1] = False
+    assert torch.equal(image.expand_as(source)[outside.expand_as(source)], source[outside.expand_as(source)])
+    # the edit's own +0.03 drift is taken out with the rest of the crop's
+    assert (image - torch.tensor([0.9, 0.1, 0.1]).view(1, 3, 1, 1))[:, :, 330:390, 430:490].abs().max() < 0.01
+    assert (image - source)[:, :, y0 + 2:y0 + 20, x0 + 40:x1 - 40].abs().mean() < 0.01
+
+
+def test_paste_back_undoes_a_shift_of_the_whole_picture():
+    source, moved = moved_scene(8, 8)
+    edited = with_square(moved, 308, 408, 120)
+    _, _, unaligned = region.kept_outside(source, edited, align=False)
+    image, _, record = region.kept_outside(source, edited)
+    assert unaligned["decision"] != "paste"
+    assert record["decision"] == "paste" and record["shift_xy"] == [8, 8] and record["box_fraction"] < 0.3
+    assert (image - source)[:, :, 600:700, 800:900].abs().max() == 0
+    assert (image - torch.tensor([0.9, 0.1, 0.1]).view(1, 3, 1, 1))[:, :, 330:390, 430:490].abs().max() < 0.02
+
+
+def test_paste_back_undoes_a_slight_zoom():
+    source, edited = zoomed_scene(0.995, -2, -2)
+    edited = with_square(edited, 300, 400, 120)
+    image, _, record = region.kept_outside(source, edited)
+    assert record["decision"] == "paste" and record["box_fraction"] < 0.3 and record["zoom"] != 1
+    x0, y0, x1, y1 = record["box"]
+    assert torch.equal(image[..., :, :x0], source[..., :, :x0])
+    assert (image - torch.tensor([0.9, 0.1, 0.1]).view(1, 3, 1, 1))[:, :, 330:390, 430:490].abs().max() < 0.02
+
+
+def test_paste_back_keeps_a_whole_picture_edit_as_it_is():
+    source = scene()
+    edited = scene(seed=1)
+    image, alpha, record = region.kept_outside(source, edited)
+    assert record["decision"] == "box too large, edit kept as it is"
+    assert torch.equal(image, edited) and not alpha.any()
+
+
+def test_mask_pastes_an_edit_too_faint_to_find():
+    source = scene()
+    edited = source.clone()
+    edited[..., 300:340, 400:440] = (source[..., 300:340, 400:440] + 0.04).clamp(0, 1)  # a faint, small change
+    _, _, searched = region.kept_outside(source, edited)
+    mask = torch.zeros(1, 1, 768, 1024)
+    mask[..., 290:350, 390:450] = 1
+    image, alpha, record = region.kept_outside(source, edited, mask=mask)
+    assert searched["decision"] != "paste"
+    assert record["decision"] == "paste" and record["region"] == "mask"
+    x0, y0, x1, y1 = record["box"]
+    assert x0 <= 390 and y0 <= 290 and x1 >= 450 and y1 >= 350 and all(edge % region.BOX_GRID == 0 for edge in record["box"])
+    outside = torch.ones(768, 1024, dtype=torch.bool)
+    outside[y0:y1, x0:x1] = False
+    assert torch.equal(image[..., outside], source[..., outside])
+    assert (image - edited)[..., 310:330, 410:430].abs().max() < 0.01
+
+
+def test_mask_larger_than_max_crop_is_still_pasted():
+    source = scene()
+    edited = with_square(source, 100, 100, 500)
+    mask = torch.ones(1, 1, 768, 1024)
+    mask[..., :, 900:] = 0
+    _, _, record = region.kept_outside(source, edited, mask=mask)
+    assert record["decision"] == "paste" and record["box_fraction"] > region.GLOBAL_FRACTION
+
+
+def test_empty_mask_searches():
+    source = scene()
+    _, _, record = region.kept_outside(source, with_square(source, 300, 400, 120), mask=torch.zeros(1, 1, 768, 1024))
+    assert record["region"] == "found" and record["decision"] == "paste"
+
+
+def test_mask_box_on_a_large_frame_reaches_the_edge():
+    mask = torch.zeros(1, 1, 2400, 3208)
+    mask[..., 2200:, 3000:] = 1
+    _, box, scale = region.masked_region(mask)
+    assert scale == 3 and box[2] == 3208 and box[3] == 2400
