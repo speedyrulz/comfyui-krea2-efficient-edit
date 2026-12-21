@@ -18,10 +18,8 @@ import torch.nn.functional as F
 import comfy.model_management
 import comfy.sample
 import comfy.samplers
-import comfy.utils
-import latent_preview
 
-from .nodes import LOG, MODES, as_chw, crop_step, decode
+from .nodes import LOG, MODES, Progress, as_chw, crop_step, decode
 from .region import GLOBAL_FRACTION, box_fraction, find_region, masked_region, on_grid as box_on_grid, paste
 
 SPATIAL = 16
@@ -169,27 +167,12 @@ class QwenRun:
         self.seed, self.steps, self.cfg, self.sampler_name, self.scheduler = seed, steps, cfg, sampler_name, scheduler
         self.sigmas, self.latent, self.crop_encode = sigmas, latent, crop_encode
         self.height, self.width = source.shape[1:3]
-        # live previews and step progress in the UI, as KSampler gives them
-        self.previewer = latent_preview.get_previewer(model.load_device, model.model.latent_format)
-        self.progress = comfy.utils.ProgressBar(steps)
+        self.progress = Progress(model, steps, SPATIAL)
 
     def sample(self, positive, negative, latent, start, last, add_noise, capture=None, frame=None, box=None):
         """Steps start..last. `capture` keeps the last clean-image prediction. With `frame` and `box`
         the run is on a crop: its preview is shown in place in `frame` (a whole-frame prediction)."""
-        offset = start or 0
-
-        def callback(step, x0, x, total):
-            if capture is not None:
-                capture["x0"] = x0.detach().clone()
-            image = None
-            if self.previewer is not None:
-                shown = x0
-                if frame is not None:
-                    bx0, by0, bx1, by1 = box
-                    shown = frame.to(x0.device, x0.dtype).clone()
-                    shown[..., by0 // SPATIAL:by1 // SPATIAL, bx0 // SPATIAL:bx1 // SPATIAL] = x0
-                image = self.previewer.decode_latent_to_preview_image("JPEG", shown)
-            self.progress.update_absolute(offset + step + 1, self.steps, image)
+        callback = self.progress.callback(start, capture, frame, box)
         noise = comfy.sample.prepare_noise(latent, self.seed) if add_noise else \
             comfy.sample.prepare_empty_noise(latent)
         # a copy: KSampler.sample can write into the schedule it is given

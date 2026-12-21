@@ -113,6 +113,10 @@ KSampler + VAEDecode.
   different canvas.
 - Edits whose first steps show nothing (very subtle changes) run on the whole frame.
 
+Both nodes show live previews and step progress the way KSampler does, using ComfyUI's preview
+method setting. During the crop steps the preview is the whole frame, with the crop's progress
+in its box.
+
 ## Qwen Image 2.1 Efficient Edit
 
 The same as Krea 2 Efficient Edit, for Qwen Image 2.1 and Qwen Image 2.1 Turbo in ComfyUI's own
@@ -150,9 +154,8 @@ The search misses thin or very small edits, such as recolouring a bicycle's fram
 run on the whole frame. Paint a `mask` over them instead. With a mask the node also skips the
 preview decode after the first steps.
 
-The node shows live previews and step progress the way KSampler does, using ComfyUI's preview
-method setting (Latent2RGB by default, TAESD with `taeqi2_1_decoder` in `models/vae_approx`).
-During the crop steps the preview is the whole frame, with the crop's progress in its box.
+Previews work as on the Krea node; for TAESD previews put `taeqi2_1_decoder` in
+`models/vae_approx`.
 
 Every box is on a 32 px grid, as Qwen's reference images are. The output is the input cut to a
 multiple of 32 px. Transparent (RGBA) edits are not supported: the result is RGB.
