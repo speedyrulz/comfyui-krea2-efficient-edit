@@ -5,7 +5,8 @@
 MODELS holds Comfy-Org/Qwen-Image-2.1's qwen_image_2.1_turbo_bf16, qwen3vl_8b_bf16 and
 qwen_image_2.1_vae_bf16 (and qwen_image_2.1_bf16 for the base model cases, if present). Writes
 <case>.png (source | whole frame | crop | crop mask) and results.json: seconds for each, the
-decision and box, and whether the crop result is the source outside its box.
+decision and box, and whether the crop result is the source outside its box. A case in MASKS also
+runs with that rough painted mask (<case>_mask.png). CASES=a,b runs only those cases.
 """
 import gc
 import importlib
@@ -19,6 +20,7 @@ COMFY = pathlib.Path(os.environ["COMFYUI"])
 MODELS = pathlib.Path(os.environ["MODELS"])
 OUT = pathlib.Path(os.environ.get("OUT", "qwen21_efficient_out"))
 CROP_ENCODE = os.environ.get("CROP_ENCODE", "reuse")
+CASES = [case for case in os.environ.get("CASES", "").split(",") if case]
 sys.path.insert(0, str(COMFY))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2].parent))
 
@@ -52,6 +54,16 @@ EDITS = [  # scene, case, prompt
     ("market", "bicycle_blue", "Make the red bicycle blue. Keep everything else exactly the same."),
     ("market", "apron_hat", "Give the vendor in the green apron a straw hat. Keep everything else exactly the same."),
 ]
+MASKS = {  # case: a rough rectangle (x0, y0, x1, y1) over what the edit changes, as a user would paint it
+    "bicycle_blue": (1180, 1060, 1650, 1490),
+}
+
+
+def painted(case, source):
+    x0, y0, x1, y1 = MASKS[case]
+    mask = torch.zeros(1, *source.shape[1:3])
+    mask[:, y0:y1, x0:x1] = 1
+    return mask
 
 
 def load(name, kind):
@@ -78,12 +90,12 @@ def to_png(tensor, path):
     Image.fromarray((tensor[0].clamp(0, 1) * 255).round().byte().numpy()).save(path)
 
 
-def run(node, model, clip, vae, source, prompt, mode, sigmas, steps, crop_after, seed=11):
+def run(node, model, clip, vae, source, prompt, mode, sigmas, steps, crop_after, seed=11, mask=None):
     comfy.model_management.soft_empty_cache()
     torch.cuda.synchronize()
     started = time.perf_counter()
     image, mask = node.edit(model, clip, vae, source, prompt, "", seed, steps, 1.0, "euler", "simple", mode,
-                            crop_after, 0.7, 1, crop_encode=CROP_ENCODE, sigmas=sigmas)
+                            crop_after, 0.7, 1, crop_encode=CROP_ENCODE, sigmas=sigmas, mask=mask)
     torch.cuda.synchronize()
     return image, mask, round(time.perf_counter() - started, 2)
 
@@ -94,8 +106,11 @@ def main():
     clip = load("qwen3vl_8b_bf16.safetensors", "clip")
     vae = load("qwen_image_2.1_vae_bf16.safetensors", "vae")
     turbo = load("qwen_image_2.1_turbo_bf16.safetensors", "model")
+    edits = [edit for edit in EDITS if not CASES or edit[1] in CASES]
     sources = {}
     for name, (size, prompt) in SCENES.items():
+        if not any(scene == name for scene, _, _ in edits):
+            continue
         sources[name] = generate(turbo, clip, vae, prompt, size, 7)
         to_png(sources[name], OUT / f"source_{name}.png")
         print(f"source {name} {tuple(sources[name].shape)}", flush=True)
@@ -107,7 +122,8 @@ def main():
     del turbo
     results = []
     # warm-up so the first timed run does not pay for loading
-    run(node, models["turbo"], clip, vae, sources["cafe"], EDITS[0][2], "whole frame", TURBO_SIGMAS, 8, 0.25)
+    warm_source, warm_prompt = sources[edits[0][0]], edits[0][2]
+    run(node, models["turbo"], clip, vae, warm_source, warm_prompt, "whole frame", TURBO_SIGMAS, 8, 0.25)
     for label, sigmas, steps, crop_after in configs:
         if label not in models:
             models.clear()
@@ -115,27 +131,31 @@ def main():
             comfy.model_management.unload_all_models()
             comfy.model_management.soft_empty_cache()
             models[label] = load("qwen_image_2.1_bf16.safetensors", "model")
-            run(node, models[label], clip, vae, sources["cafe"], EDITS[0][2], "whole frame", None, steps, crop_after)
+            run(node, models[label], clip, vae, warm_source, warm_prompt, "whole frame", None, steps, crop_after)
         model = models[label]
-        for scene, case, prompt in EDITS:
+        for scene, case, prompt in edits:
             if label == "base" and scene == "market" and case != "bicycle_blue":
                 continue
             source = sources[scene]
             whole, _, whole_seconds = run(node, model, clip, vae, source, prompt, "whole frame", sigmas, steps, crop_after)
-            crop, mask, crop_seconds = run(node, model, clip, vae, source, prompt, "crop", sigmas, steps, crop_after)
-            outside = mask[0] == 0
-            record = {
-                "model": label, "crop_encode": CROP_ENCODE, "crop_after": crop_after, "case": case, "size": list(source.shape[1:3]),
-                "whole_seconds": whole_seconds, "crop_seconds": crop_seconds,
-                "speedup": round(whole_seconds / crop_seconds, 2), "pasted": bool(mask.any()),
-                "box_fraction": round(float((mask[0] > 0).float().mean()), 3),
-                "outside_is_source": bool(torch.equal(crop[0][outside], source[0][outside])) if mask.any() else None,
-            }
-            print(json.dumps(record), flush=True)
-            results.append(record)
-            sheet = torch.cat([source, whole, crop, mask[..., None].expand(-1, -1, -1, 3)], dim=2)
-            to_png(sheet, OUT / f"{label}_{crop_after}_{case}.png")
-            (OUT / "results.json").write_text(json.dumps(results, indent=1))
+            for painted_mask in [None, painted(case, source)] if case in MASKS else [None]:
+                crop, mask, crop_seconds = run(node, model, clip, vae, source, prompt, "crop", sigmas, steps,
+                                               crop_after, mask=painted_mask)
+                outside = mask[0] == 0
+                record = {
+                    "model": label, "crop_encode": CROP_ENCODE, "crop_after": crop_after, "case": case,
+                    "mask": painted_mask is not None, "size": list(source.shape[1:3]),
+                    "whole_seconds": whole_seconds, "crop_seconds": crop_seconds,
+                    "speedup": round(whole_seconds / crop_seconds, 2), "pasted": bool(mask.any()),
+                    "box_fraction": round(float((mask[0] > 0).float().mean()), 3),
+                    "outside_is_source": bool(torch.equal(crop[0][outside], source[0][outside])) if mask.any() else None,
+                }
+                print(json.dumps(record), flush=True)
+                results.append(record)
+                sheet = torch.cat([source, whole, crop, mask[..., None].expand(-1, -1, -1, 3)], dim=2)
+                suffix = "_mask" if painted_mask is not None else ""
+                to_png(sheet, OUT / f"{label}_{crop_after}_{case}{suffix}.png")
+                (OUT / "results.json").write_text(json.dumps(results, indent=1))
     (OUT / "DONE").write_text("ok")
 
 
