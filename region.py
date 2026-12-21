@@ -102,15 +102,32 @@ def find_region(prediction, source):
     core = changed(prediction, source)
     box = box_of(core)
     if scale > 1:
-        small_height, small_width = core.shape[-2:]
+        box = full_size_box(box, core.shape[-2:], scale, height, width)
         core = F.interpolate(core.float(), size=(height, width), mode="nearest") > 0.5
-        if box:
-            # An edge on the small copy's own edge is the frame's edge. Scaled up, it can fall a few px
-            # short of it (the frame need not divide by the scale) and off the 8 px latent grid.
-            x0, y0, x1, y1 = box
-            box = [x0 * scale, y0 * scale, width if x1 == small_width else x1 * scale,
-                   height if y1 == small_height else y1 * scale]
     return core, box, scale
+
+
+def full_size_box(box, small_size, scale, height, width):
+    """A box found on the copy `scale` times smaller, at full size."""
+    if not box:
+        return box
+    # An edge on the small copy's own edge is the frame's edge. Scaled up, it can fall a few px
+    # short of it (the frame need not divide by the scale) and off the 8 px latent grid.
+    x0, y0, x1, y1 = box
+    return [x0 * scale, y0 * scale, width if x1 == small_size[1] else x1 * scale,
+            height if y1 == small_size[0] else y1 * scale]
+
+
+def masked_region(mask):
+    """Region and box from a painted mask (1, 1, H, W): the region is where the mask is over 0.5, the
+    box padded and on the grid as find_region's. The box is None when nothing is painted."""
+    height, width = mask.shape[-2:]
+    scale = region_scale(height, width)
+    core = mask > 0.5
+    if scale == 1:
+        return core, box_of(core), scale
+    small = F.interpolate(core.float(), size=(height // scale, width // scale), mode="area") > 0
+    return core, full_size_box(box_of(small), small.shape[-2:], scale, height, width), scale
 
 
 def box_fraction(box, height, width):
@@ -295,13 +312,14 @@ def shifted(image, dy, dx, fill):
     return out
 
 
-def kept_outside(source, edited, max_crop=GLOBAL_FRACTION, align=True):
+def kept_outside(source, edited, max_crop=GLOBAL_FRACTION, align=True, mask=None):
     """A finished edit pasted back into its source where it changed it, so everything outside the
     edited box is the source: (image, alpha, record). Both (1, C, H, W) at the same size.
 
     With `align`, a slight zoom or shift of the whole picture the edit made is undone first. When
     nothing changed, or the box covers more than `max_crop` of the frame, `edited` comes back as it
-    is and alpha is 0."""
+    is and alpha is 0. A `mask` (1, 1, H, W) with anything painted on it gives the region instead,
+    whatever its size."""
     height, width = source.shape[-2:]
     record = {}
     if align:
@@ -310,10 +328,13 @@ def kept_outside(source, edited, max_crop=GLOBAL_FRACTION, align=True):
         record.update({"zoom": round(zoom, 5), "shift_xy": [round(dx, 1), round(dy, 1)]})
     else:
         edited_aligned = edited
-    core, box, scale = find_region(edited_aligned, source)
+    core, box, scale = masked_region(mask) if mask is not None else (None, None, 1)
+    record["region"] = "mask" if box is not None else "found"
+    if box is None:
+        core, box, scale = find_region(edited_aligned, source)
     fraction = box_fraction(box, height, width)
     record.update({"box": box, "box_fraction": round(fraction, 3)})
-    if box is None or fraction > max_crop:
+    if box is None or (fraction > max_crop and record["region"] == "found"):
         record["decision"] = "no change found, edit kept as it is" if box is None else \
             "box too large, edit kept as it is"
         return edited, torch.zeros(1, 1, height, width, device=source.device), record

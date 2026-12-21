@@ -200,6 +200,11 @@ class EditPasteBack:
                     "undo a slight zoom (up to 2%) or shift (up to about 16 px at 1 megapixel) of the whole picture "
                     "before comparing, so a model that nudges the frame does not mark everything as changed")}),
             },
+            "optional": {
+                "mask": ("MASK", {"tooltip": (
+                    "where the edit is, painted roughly: pasted (padded, feathered) instead of searching. For edits "
+                    "the node cannot find, such as a small change on a distant subject. Empty: it searches")}),
+            },
         }
 
     RETURN_TYPES = ("IMAGE", "MASK")
@@ -212,7 +217,7 @@ class EditPasteBack:
                    "border, so every pixel outside the edited box is the original. Works with any edit model, "
                    "e.g. Qwen Image 2.1.")
 
-    def paste_back(self, source, edited, max_crop, align):
+    def paste_back(self, source, edited, max_crop, align, mask=None):
         device = comfy.model_management.get_torch_device()
         height, width = source.shape[1:3]
         images, masks = [], []
@@ -220,7 +225,12 @@ class EditPasteBack:
             original = as_chw(source[min(index, source.shape[0] - 1):][:1, ..., :3], device).float()
             result = at_size(as_chw(edited[index:index + 1, ..., :3], device).float(), height, width)
             started = time.perf_counter()
-            image, alpha, record = kept_outside(original, result, max_crop, align)
+            painted = None
+            if mask is not None:
+                masks_in = mask.reshape(-1, *mask.shape[-2:])
+                painted = masks_in[min(index, masks_in.shape[0] - 1)][None, None].to(device).float()
+                painted = F.interpolate(painted, size=(height, width), mode="bilinear")
+            image, alpha, record = kept_outside(original, result, max_crop, align, painted)
             record.update({"index": index, "seconds": round(time.perf_counter() - started, 2)})
             if tuple(edited.shape[1:3]) != (height, width):
                 record["resized_from"] = [edited.shape[2], edited.shape[1]]

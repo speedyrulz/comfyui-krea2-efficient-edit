@@ -130,9 +130,11 @@ and the edit's decoded output into `edited`.
 | `edited` | the finished edit; a batch is fine, each image finds its own region |
 | `max_crop` | a changed box larger than this share of the frame is a whole-picture edit and comes back as it is (0.7) |
 | `align` | undo a slight zoom (up to 2%) or shift (up to about 16 px at 1 megapixel) of the whole picture before comparing |
+| `mask` | optional: where the edit is, painted roughly (e.g. in the Mask Editor on the source's Load Image). That area is pasted, padded and feathered, instead of searching, whatever its size. Empty: it searches |
 
 The second output, `paste_mask`, shows where the edit was pasted (all zero when it came back as it
-is). The console logs the zoom, the shift, the box and the decision for every image.
+is). The console logs the zoom, the shift, whether the region was painted or found, the box and the
+decision for every image.
 
 - The edit must line up with the source. On Qwen Image 2.1, leave `custom_size` off so the canvas
   comes from `image_1`; the docs warn that a canvas of another size can shift the edit. A slight
@@ -142,11 +144,13 @@ is). The console logs the zoom, the shift, the box and the decision for every im
   source first, so you can also paste an edit made at a lower resolution into the full-size
   original. A different shape is refused.
 - Edits too subtle to find (a slight smile) come back as they are. So do small edits on a small
-  subject: a hat on a distant passer-by is under the size the region finder looks for.
+  subject: a hat on a distant passer-by is under the size the region finder looks for. Paint a
+  `mask` over such an edit and it is pasted.
 - Qwen Image 2.1 often zooms the whole picture very slightly. On a test with Turbo at 1024x768,
   three of four local edits were zoomed by 0.25-0.75% and shifted 1-3 px, which `align` undoes.
   The same test's hat on a distant passer-by was still not found: Qwen re-renders the whole street
-  a little, and that changes the picture more than the hat does.
+  a little, and that changes the picture more than the hat does. With a `mask` painted over her
+  head, it was pasted in place.
 
 ## Licence
 

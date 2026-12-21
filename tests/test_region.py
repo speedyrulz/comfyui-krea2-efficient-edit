@@ -191,3 +191,43 @@ def test_paste_back_keeps_a_whole_picture_edit_as_it_is():
     image, alpha, record = region.kept_outside(source, edited)
     assert record["decision"] == "box too large, edit kept as it is"
     assert torch.equal(image, edited) and not alpha.any()
+
+
+def test_mask_pastes_an_edit_too_faint_to_find():
+    source = scene()
+    edited = source.clone()
+    edited[..., 300:340, 400:440] = (source[..., 300:340, 400:440] + 0.04).clamp(0, 1)  # a faint, small change
+    _, _, searched = region.kept_outside(source, edited)
+    mask = torch.zeros(1, 1, 768, 1024)
+    mask[..., 290:350, 390:450] = 1
+    image, alpha, record = region.kept_outside(source, edited, mask=mask)
+    assert searched["decision"] != "paste"
+    assert record["decision"] == "paste" and record["region"] == "mask"
+    x0, y0, x1, y1 = record["box"]
+    assert x0 <= 390 and y0 <= 290 and x1 >= 450 and y1 >= 350 and all(edge % region.BOX_GRID == 0 for edge in record["box"])
+    outside = torch.ones(768, 1024, dtype=torch.bool)
+    outside[y0:y1, x0:x1] = False
+    assert torch.equal(image[..., outside], source[..., outside])
+    assert (image - edited)[..., 310:330, 410:430].abs().max() < 0.01
+
+
+def test_mask_larger_than_max_crop_is_still_pasted():
+    source = scene()
+    edited = with_square(source, 100, 100, 500)
+    mask = torch.ones(1, 1, 768, 1024)
+    mask[..., :, 900:] = 0
+    _, _, record = region.kept_outside(source, edited, mask=mask)
+    assert record["decision"] == "paste" and record["box_fraction"] > region.GLOBAL_FRACTION
+
+
+def test_empty_mask_searches():
+    source = scene()
+    _, _, record = region.kept_outside(source, with_square(source, 300, 400, 120), mask=torch.zeros(1, 1, 768, 1024))
+    assert record["region"] == "found" and record["decision"] == "paste"
+
+
+def test_mask_box_on_a_large_frame_reaches_the_edge():
+    mask = torch.zeros(1, 1, 2400, 3208)
+    mask[..., 2200:, 3000:] = 1
+    _, box, scale = region.masked_region(mask)
+    assert scale == 3 and box[2] == 3208 and box[3] == 2400
