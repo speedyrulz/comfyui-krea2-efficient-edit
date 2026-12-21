@@ -231,3 +231,12 @@ def test_mask_box_on_a_large_frame_reaches_the_edge():
     mask[..., 2200:, 3000:] = 1
     _, box, scale = region.masked_region(mask)
     assert scale == 3 and box[2] == 3208 and box[3] == 2400
+
+
+def test_box_on_a_coarser_grid():
+    for height, width in ((768, 1024), (2400, 3200)):
+        source = scene(height, width)
+        _, box16, _ = region.find_region(with_square(source, height // 3, width // 3, 200), source)
+        _, box32, _ = region.find_region(with_square(source, height // 3, width // 3, 200), source, grid=32)
+        assert all(edge % 32 == 0 for edge in box32)
+        assert box32[0] <= box16[0] and box32[1] <= box16[1] and box32[2] >= box16[2] and box32[3] >= box16[3]
