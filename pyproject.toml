@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-krea2-efficient-edit"
-description = "Krea 2 Edit that reads where the edit is going from its first steps and runs the rest on that region only: 1.6-3.5x faster local edits, pixels outside the edit untouched. Needs comfyui-krea2edit. Also Edit Paste Back, which keeps the original outside the edit for any model, e.g. Qwen Image 2.1."
-version = "0.2.0"
+description = "Krea 2 Edit that reads where the edit is going from its first steps and runs the rest on that region only: 1.6-3.5x faster local edits, pixels outside the edit untouched. Needs comfyui-krea2edit. Also Qwen Image 2.1 Efficient Edit, the same for Qwen Image 2.1, and Edit Paste Back, which keeps the original outside the edit for any model."
+version = "0.3.0"
 license = { file = "LICENSE" }
 readme = "README.md"
 requires-python = ">=3.10"

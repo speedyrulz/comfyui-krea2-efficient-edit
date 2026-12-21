@@ -91,8 +91,9 @@ def region_scale(height, width):
     return max(1, round(math.sqrt(height * width / (1024 * 1024))))
 
 
-def find_region(prediction, source):
-    """Region and box at full size, found on a copy of about 1 megapixel."""
+def find_region(prediction, source, grid=BOX_GRID):
+    """Region and box at full size, found on a copy of about 1 megapixel. The box's edges are on
+    `grid` px at full size."""
     height, width = source.shape[-2:]
     scale = region_scale(height, width)
     if scale > 1:
@@ -104,7 +105,16 @@ def find_region(prediction, source):
     if scale > 1:
         box = full_size_box(box, core.shape[-2:], scale, height, width)
         core = F.interpolate(core.float(), size=(height, width), mode="nearest") > 0.5
-    return core, box, scale
+    return core, on_grid(box, grid, height, width), scale
+
+
+def on_grid(box, grid, height, width):
+    """`box` widened so its edges are on `grid` px; an edge on the frame's edge stays there."""
+    if not box:
+        return box
+    x0, y0, x1, y1 = box
+    return [x0 // grid * grid, y0 // grid * grid, width if x1 == width else min(width, -(-x1 // grid) * grid),
+            height if y1 == height else min(height, -(-y1 // grid) * grid)]
 
 
 def full_size_box(box, small_size, scale, height, width):

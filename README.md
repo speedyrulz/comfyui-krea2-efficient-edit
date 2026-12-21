@@ -113,6 +113,30 @@ KSampler + VAEDecode.
   different canvas.
 - Edits whose first steps show nothing (very subtle changes) run on the whole frame.
 
+## Qwen Image 2.1 Efficient Edit
+
+The same as Krea 2 Efficient Edit, for Qwen Image 2.1 and Qwen Image 2.1 Turbo in ComfyUI's own
+Qwen Image 2.1 support (no other node pack needed). It replaces Text Encode Qwen Image 2.1,
+the sampler and VAE Decode: wire the model (after Qwen Image 2.1 Cache if you use it), the
+Qwen3-VL text encoder, the VAE and your picture into it, and write the prompt on the node.
+
+The node encodes the prompt twice: once with the whole picture, then, if the edit is local, with
+the cropped picture, so the text encoder and the reference latents both see the crop. The
+remaining steps run on the crop with its own prefix cache.
+
+| input | what it does |
+|---|---|
+| `model`, `clip`, `vae` | Qwen Image 2.1 or Turbo, the Qwen3-VL 8B text encoder (type `qwen_image`), the Qwen Image 2.1 VAE |
+| `image` | the picture to edit (`image_1`), at the output size; cut (not scaled) to a multiple of 32 px |
+| `prompt`, `negative_prompt` | as on Text Encode Qwen Image 2.1 |
+| `steps`, `cfg`, `sampler_name`, `scheduler` | as on KSampler: 25 steps, cfg 1, euler / simple for the base model |
+| `sigmas` | optional: a fixed schedule, for Turbo the template's Manual Sigmas (`1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568, 0`); replaces `steps` and `scheduler` |
+| `image_2`, `image_3` | optional further references; they stay whole in the crop run |
+| `mode`, `crop_after`, `max_crop`, `batch_size` | as on Krea 2 Efficient Edit |
+
+Every box is on a 32 px grid, as Qwen's reference images are. The output is the input cut to a
+multiple of 32 px. Transparent (RGBA) edits are not supported: the result is RGB.
+
 ## Edit Paste Back (any edit model, e.g. Qwen Image 2.1)
 
 A second node that does only the last step, for a finished edit from any model. It finds where
