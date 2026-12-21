@@ -140,7 +140,12 @@ is). The console logs the shift, the box and the decision for every image.
 - An edit of another size but the same shape (e.g. rounded to a multiple of 32) is resized to the
   source first, so you can also paste an edit made at a lower resolution into the full-size
   original. A different shape is refused.
-- Edits too subtle to find (a slight smile) come back as they are.
+- Edits too subtle to find (a slight smile) come back as they are. So do small edits on a small
+  subject: a hat on a distant passer-by is under the size the region finder looks for.
+- Qwen Image 2.1 sometimes moves the whole picture slightly. On a test with Turbo at 1024x768,
+  three of four local edits kept the frame in place and pasted back cleanly. The fourth zoomed by
+  about 0.5% and shifted 2 px; `align` undoes only the shift, so the whole frame then reads as
+  changed a little.
 
 ## Licence
 

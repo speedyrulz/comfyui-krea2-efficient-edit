@@ -62,12 +62,15 @@ def sheet(*tensors):
 
 
 def outside_difference(a, b, box):
-    """Mean and max |a - b| in 0..255 outside `box` (everywhere when there is no box)."""
+    """Mean and max |a - b| in 0..255 outside `box` (everywhere when there is no box; None when the
+    box is the whole frame)."""
     keep = torch.ones(a.shape[-2:], dtype=torch.bool)
     if box:
         x0, y0, x1, y1 = box
         keep[y0:y1, x0:x1] = False
     d = (a - b).abs().amax(1)[0][keep.to(a.device)] * 255
+    if not d.numel():
+        return None
     return round(float(d.mean()), 3), round(float(d.max()), 3)
 
 
