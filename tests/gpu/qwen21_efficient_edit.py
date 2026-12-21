@@ -18,6 +18,7 @@ import time
 COMFY = pathlib.Path(os.environ["COMFYUI"])
 MODELS = pathlib.Path(os.environ["MODELS"])
 OUT = pathlib.Path(os.environ.get("OUT", "qwen21_efficient_out"))
+CROP_ENCODE = os.environ.get("CROP_ENCODE", "reuse")
 sys.path.insert(0, str(COMFY))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2].parent))
 
@@ -82,7 +83,7 @@ def run(node, model, clip, vae, source, prompt, mode, sigmas, steps, crop_after,
     torch.cuda.synchronize()
     started = time.perf_counter()
     image, mask = node.edit(model, clip, vae, source, prompt, "", seed, steps, 1.0, "euler", "simple", mode,
-                            crop_after, 0.7, 1, sigmas=sigmas)
+                            crop_after, 0.7, 1, crop_encode=CROP_ENCODE, sigmas=sigmas)
     torch.cuda.synchronize()
     return image, mask, round(time.perf_counter() - started, 2)
 
@@ -124,7 +125,7 @@ def main():
             crop, mask, crop_seconds = run(node, model, clip, vae, source, prompt, "crop", sigmas, steps, crop_after)
             outside = mask[0] == 0
             record = {
-                "model": label, "crop_after": crop_after, "case": case, "size": list(source.shape[1:3]),
+                "model": label, "crop_encode": CROP_ENCODE, "crop_after": crop_after, "case": case, "size": list(source.shape[1:3]),
                 "whole_seconds": whole_seconds, "crop_seconds": crop_seconds,
                 "speedup": round(whole_seconds / crop_seconds, 2), "pasted": bool(mask.any()),
                 "box_fraction": round(float((mask[0] > 0).float().mean()), 3),

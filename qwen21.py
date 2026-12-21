@@ -23,6 +23,7 @@ from .region import GLOBAL_FRACTION, box_fraction, find_region, paste
 
 SPATIAL = 16
 GRID = 32
+CROP_ENCODE = ["reuse", "re-encode"]
 
 
 def encode(clip, vae, prompt, negative_prompt, images):
@@ -37,6 +38,21 @@ def encode(clip, vae, prompt, negative_prompt, images):
     positive, negative, _ = TextEncodeQwenImage21.execute(clip, prompt, negative_prompt, vae=vae, resolution=0,
                                                           images=named).args
     return positive, negative
+
+
+def cropped_reference(conditioning, box):
+    """`conditioning` with its first reference latent (the picture being edited) cut to `box`. The
+    text part is kept: it was encoded with the whole picture, which the prompt was written about."""
+    x0, y0, x1, y1 = box
+    out = []
+    for embedding, values in conditioning:
+        values = dict(values)
+        references = list(values.get("reference_latents") or [])
+        if references:
+            references[0] = references[0][..., y0 // SPATIAL:y1 // SPATIAL, x0 // SPATIAL:x1 // SPATIAL].contiguous()
+            values["reference_latents"] = references
+        out.append([embedding, values])
+    return out
 
 
 def on_grid(image):
@@ -76,6 +92,10 @@ class QwenImage21EfficientEdit:
                     "a box larger than this share of the frame runs on the whole frame")}),
                 "batch_size": ("INT", {"default": 1, "min": 1, "max": 64, "tooltip": (
                     "images with seeds seed, seed+1, ...; each finds its own region")}),
+                "crop_encode": (CROP_ENCODE, {"default": CROP_ENCODE[0], "tooltip": (
+                    "reuse: the crop run keeps the whole picture's text encoding and cuts the reference latent "
+                    "to the box (fast). re-encode: the text encoder and VAE see the cropped picture again "
+                    "(about 1-2 s more)")}),
             },
             "optional": {
                 "image_2": ("IMAGE", {"tooltip": "further reference, as image_2 on Text Encode Qwen Image 2.1; "
@@ -95,7 +115,7 @@ class QwenImage21EfficientEdit:
                    "on that region only, pasted back into the untouched source.")
 
     def edit(self, model, clip, vae, image, prompt, negative_prompt, seed, steps, cfg, sampler_name, scheduler, mode,
-             crop_after, max_crop, batch_size, image_2=None, image_3=None, sigmas=None):
+             crop_after, max_crop, batch_size, crop_encode=CROP_ENCODE[0], image_2=None, image_3=None, sigmas=None):
         source = on_grid(image)
         references = [image_2, image_3]
         positive, negative = encode(clip, vae, prompt, negative_prompt, [source] + references)
@@ -107,7 +127,7 @@ class QwenImage21EfficientEdit:
         images, masks = [], []
         for index in range(batch_size):
             run = QwenRun(model, clip, vae, prompt, negative_prompt, source, references, positive, negative,
-                          seed + index, steps, cfg, sampler_name, scheduler, sigmas, latent)
+                          seed + index, steps, cfg, sampler_name, scheduler, sigmas, latent, crop_encode)
             started = time.perf_counter()
             if mode == "whole frame" or steps < 2:
                 result, mask, record = run.whole_frame()
@@ -123,12 +143,12 @@ class QwenImage21EfficientEdit:
 
 class QwenRun:
     def __init__(self, model, clip, vae, prompt, negative_prompt, source, references, positive, negative, seed, steps,
-                 cfg, sampler_name, scheduler, sigmas, latent):
+                 cfg, sampler_name, scheduler, sigmas, latent, crop_encode=CROP_ENCODE[0]):
         self.model, self.clip, self.vae = model, clip, vae
         self.prompt, self.negative_prompt = prompt, negative_prompt
         self.source, self.references, self.positive, self.negative = source, references, positive, negative
         self.seed, self.steps, self.cfg, self.sampler_name, self.scheduler = seed, steps, cfg, sampler_name, scheduler
-        self.sigmas, self.latent = sigmas, latent
+        self.sigmas, self.latent, self.crop_encode = sigmas, latent, crop_encode
         self.height, self.width = source.shape[1:3]
 
     def sample(self, positive, negative, latent, start, last, add_noise, capture=None):
@@ -169,9 +189,13 @@ class QwenRun:
         record["decision"] = "crop"
         x0, y0, x1, y1 = box
         started = time.perf_counter()
-        positive, negative = encode(self.clip, self.vae, self.prompt, self.negative_prompt,
-                                    [self.source[:, y0:y1, x0:x1]] + self.references)
-        record["crop_encode_seconds"] = round(time.perf_counter() - started, 2)
+        if self.crop_encode == "reuse":
+            positive, negative = cropped_reference(self.positive, box), cropped_reference(self.negative, box)
+        else:
+            positive, negative = encode(self.clip, self.vae, self.prompt, self.negative_prompt,
+                                        [self.source[:, y0:y1, x0:x1]] + self.references)
+        record.update({"crop_encode": self.crop_encode,
+                       "crop_encode_seconds": round(time.perf_counter() - started, 2)})
         crop_latent = leftover[..., y0 // SPATIAL:y1 // SPATIAL, x0 // SPATIAL:x1 // SPATIAL].contiguous()
         result = self.sample(positive, negative, crop_latent, first_steps, None, False)
         crop = as_chw(decode(self.vae, result), device).clamp(0, 1)
