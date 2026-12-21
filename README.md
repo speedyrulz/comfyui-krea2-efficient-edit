@@ -136,6 +136,11 @@ text encoder and VAE again on the cropped picture instead, which costs one to tw
 | `image_2`, `image_3` | optional further references; they stay whole in the crop run |
 | `mode`, `crop_after`, `max_crop`, `batch_size` | as on Krea 2 Efficient Edit |
 | `crop_encode` | `reuse` (default) cuts the reference latent to the box; `re-encode` encodes the cropped picture again |
+| `mask` | optional: where the edit is, painted roughly (e.g. with the Load Image mask editor, at the image's size). The crop is that region's box, padded and on the 32 px grid, instead of searching; `max_crop` does not apply. Empty: it searches. Ignored in `whole frame` mode |
+
+The search misses thin or very small edits, such as recolouring a bicycle's frame at 3 MP: those
+run on the whole frame. Paint a `mask` over them instead. With a mask the node also skips the
+preview decode after the first steps.
 
 Every box is on a 32 px grid, as Qwen's reference images are. The output is the input cut to a
 multiple of 32 px. Transparent (RGBA) edits are not supported: the result is RGB.

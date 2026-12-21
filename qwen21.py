@@ -1,9 +1,9 @@
 """Qwen Image 2.1 edit that runs most of its steps on the part of the picture the edit changes.
 
 The same idea as the Krea 2 node: the first steps run on the whole frame, the model's clean-image
-prediction shows where the edit is going, and the remaining steps run on that region's box. The
-crop is set up again as an edit of the cropped source (text encoder and reference latents both
-see the crop), and the result is pasted back into the untouched source.
+prediction shows where the edit is going (or a painted mask says so), and the remaining steps
+run on that region's box, with the reference latent cut to the box. The result is pasted back
+into the untouched source.
 
 Qwen Image 2.1 specifics: 64-channel latents at 1/16 size, one token per latent pixel, and
 reference images at multiples of 32 px, so the picture and every box are on a 32 px grid. The
@@ -13,13 +13,14 @@ import json
 import time
 
 import torch
+import torch.nn.functional as F
 
 import comfy.model_management
 import comfy.sample
 import comfy.samplers
 
 from .nodes import LOG, MODES, as_chw, crop_step, decode
-from .region import GLOBAL_FRACTION, box_fraction, find_region, paste
+from .region import GLOBAL_FRACTION, box_fraction, find_region, masked_region, on_grid as box_on_grid, paste
 
 SPATIAL = 16
 GRID = 32
@@ -63,14 +64,25 @@ def on_grid(image):
     return image[:1, :height, :width, :3]
 
 
+def painted_mask(mask, index, image, source):
+    """The batch's `index`th painted mask as (1, 1, H, W) over `source`: scaled to the input image's
+    size, then cut to the grid as the image was. None without a mask."""
+    if mask is None:
+        return None
+    masks = mask.reshape(-1, *mask.shape[-2:])
+    painted = masks[min(index, masks.shape[0] - 1)][None, None].float()
+    painted = F.interpolate(painted, size=tuple(image.shape[1:3]), mode="bilinear")
+    return painted[..., :source.shape[1], :source.shape[2]]
+
+
 class QwenImage21EfficientEdit:
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
                 "model": ("MODEL", {"tooltip": "Qwen Image 2.1 (or Turbo), with Qwen Image 2.1 Cache if you use it"}),
-                "clip": ("CLIP", {"tooltip": "the Qwen3-VL 8B text encoder: the node encodes the prompt itself, "
-                                             "once for the whole frame and once for the crop"}),
+                "clip": ("CLIP", {"tooltip": "the Qwen3-VL 8B text encoder: the node encodes the prompt itself "
+                                             "(again for the crop only with crop_encode re-encode)"}),
                 "vae": ("VAE",),
                 "image": ("IMAGE", {"tooltip": "the picture to edit (image_1), at the output size; cut to a "
                                                "multiple of 32 px"}),
@@ -103,6 +115,10 @@ class QwenImage21EfficientEdit:
                 "image_3": ("IMAGE", {"tooltip": "further reference, kept whole in the crop run"}),
                 "sigmas": ("SIGMAS", {"tooltip": "a fixed schedule, e.g. Turbo's from Manual Sigmas; replaces steps "
                                                  "and scheduler"}),
+                "mask": ("MASK", {"tooltip": (
+                    "where the edit is, painted roughly: the crop is that region's box (padded, on the 32 px grid) "
+                    "instead of searching, and max_crop does not apply. For edits the node cannot find, such as a "
+                    "thin or small change. Empty: it searches. Ignored in whole frame mode")}),
             },
         }
 
@@ -115,7 +131,7 @@ class QwenImage21EfficientEdit:
                    "on that region only, pasted back into the untouched source.")
 
     def edit(self, model, clip, vae, image, prompt, negative_prompt, seed, steps, cfg, sampler_name, scheduler, mode,
-             crop_after, max_crop, batch_size, crop_encode=CROP_ENCODE[0], image_2=None, image_3=None, sigmas=None):
+             crop_after, max_crop, batch_size, crop_encode=CROP_ENCODE[0], image_2=None, image_3=None, sigmas=None, mask=None):
         source = on_grid(image)
         references = [image_2, image_3]
         positive, negative = encode(clip, vae, prompt, negative_prompt, [source] + references)
@@ -130,14 +146,15 @@ class QwenImage21EfficientEdit:
                           seed + index, steps, cfg, sampler_name, scheduler, sigmas, latent, crop_encode)
             started = time.perf_counter()
             if mode == "whole frame" or steps < 2:
-                result, mask, record = run.whole_frame()
+                result, mask_out, record = run.whole_frame()
             else:
-                result, mask, record = run.early_crop(crop_step(steps, crop_after), max_crop)
+                result, mask_out, record = run.early_crop(crop_step(steps, crop_after), max_crop,
+                                                          painted_mask(mask, index, image, source))
             record.update({"model": "qwen image 2.1", "seed": seed + index,
                            "seconds": round(time.perf_counter() - started, 2)})
             print(f"{LOG} {json.dumps(record)}", flush=True)
             images.append(result.cpu())
-            masks.append(mask.cpu())
+            masks.append(mask_out.cpu())
         return torch.cat(images), torch.cat(masks)
 
 
@@ -172,16 +189,23 @@ class QwenRun:
         result = self.sample(self.positive, self.negative, self.latent, None, None, True)
         return decode(self.vae, result), self.no_mask(), {"decision": "whole frame"}
 
-    def early_crop(self, first_steps, max_crop):
+    def early_crop(self, first_steps, max_crop, painted=None):
         device = comfy.model_management.get_torch_device()
-        capture = {}
-        leftover = self.sample(self.positive, self.negative, self.latent, 0, first_steps, True, capture)
-        prediction = decode(self.vae, self.model.model.process_latent_out(capture["x0"].float().cpu()))
         source = as_chw(self.source, device).float()
-        core, box, scale = find_region(as_chw(prediction, device).clamp(0, 1), source, GRID)
+        core, box, scale = None, None, 1
+        if painted is not None:
+            core, box, scale = masked_region(painted.to(device))
+            box = box_on_grid(box, GRID, self.height, self.width)
+        region = "mask" if box is not None else "found"
+        # with a painted region there is nothing to read from the early steps: no preview decode
+        capture = {} if box is None else None
+        leftover = self.sample(self.positive, self.negative, self.latent, 0, first_steps, True, capture)
+        if box is None:
+            prediction = decode(self.vae, self.model.model.process_latent_out(capture["x0"].float().cpu()))
+            core, box, scale = find_region(as_chw(prediction, device).clamp(0, 1), source, GRID)
         fraction = box_fraction(box, self.height, self.width)
-        record = {"box": box, "box_fraction": round(fraction, 3), "crop_after_step": first_steps}
-        if box is None or fraction > max_crop:
+        record = {"region": region, "box": box, "box_fraction": round(fraction, 3), "crop_after_step": first_steps}
+        if box is None or (fraction > max_crop and region == "found"):
             record["decision"] = "no region, whole frame" if box is None else "box too large, whole frame"
             result = self.sample(self.positive, self.negative, leftover, first_steps, None, False)
             return decode(self.vae, result), self.no_mask(), record
