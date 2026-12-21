@@ -15,6 +15,8 @@ import torch.nn.functional as F
 import comfy.model_management
 import comfy.sample
 import comfy.samplers
+import comfy.utils
+import latent_preview
 
 from .region import GLOBAL_FRACTION, box_fraction, find_region, kept_outside, paste
 
@@ -117,6 +119,36 @@ class Krea2EfficientEdit:
         return torch.cat(images), torch.cat(masks)
 
 
+class Progress:
+    """Live previews and step progress in the UI, as KSampler gives them, over sampling runs that
+    each do part of the steps. A run on a crop is shown in place in a whole-frame prediction."""
+
+    def __init__(self, model, steps, spatial=None):
+        self.steps = steps
+        self.spatial = spatial or model.model.latent_format.spacial_downscale_ratio
+        self.previewer = latent_preview.get_previewer(model.load_device, model.model.latent_format)
+        self.bar = comfy.utils.ProgressBar(steps)
+
+    def callback(self, start, capture=None, frame=None, box=None):
+        """A sampler callback for steps from `start`. `capture` keeps the last clean-image prediction;
+        with `frame` (a whole-frame latent) and `box` (px) the run is on that box."""
+        offset = start or 0
+
+        def callback(step, x0, x, total):
+            if capture is not None:
+                capture["x0"] = x0.detach().clone()
+            image = None
+            if self.previewer is not None:
+                shown = x0
+                if frame is not None:
+                    bx0, by0, bx1, by1 = (edge // self.spatial for edge in box)
+                    shown = frame.to(x0.device, x0.dtype).clone()
+                    shown[..., by0:by1, bx0:bx1] = x0
+                image = self.previewer.decode_latent_to_preview_image("JPEG", shown)
+            self.bar.update_absolute(offset + step + 1, self.steps, image)
+        return callback
+
+
 class Run:
     def __init__(self, model, whole, positive, negative, vae, source, image_b, seed, steps, cfg, sampler_name,
                  scheduler, ref_boost, ref_boost_a, latent):
@@ -125,12 +157,10 @@ class Run:
         self.sampler_name, self.scheduler = sampler_name, scheduler
         self.ref_boost, self.ref_boost_a, self.latent = ref_boost, ref_boost_a, latent
         self.height, self.width = source.shape[1:3]
+        self.progress = Progress(model, steps, SPATIAL)
 
-    def sample(self, patched, latent, start, last, add_noise, capture=None):
-        callback = None
-        if capture is not None:
-            def callback(step, x0, x, total):
-                capture["x0"] = x0.detach().clone()
+    def sample(self, patched, latent, start, last, add_noise, capture=None, frame=None, box=None):
+        callback = self.progress.callback(start, capture, frame, box)
         noise = comfy.sample.prepare_noise(latent, self.seed) if add_noise else \
             comfy.sample.prepare_empty_noise(latent)
         return comfy.sample.sample(
@@ -164,7 +194,7 @@ class Run:
         crop_latent = leftover[..., y0 // SPATIAL:y1 // SPATIAL, x0 // SPATIAL:x1 // SPATIAL].contiguous()
         patched = edit_patch(self.model, crop_latent, self.source[:, y0:y1, x0:x1], self.image_b, self.vae,
                              self.ref_boost, self.ref_boost_a)
-        result = self.sample(patched, crop_latent, first_steps, None, False)
+        result = self.sample(patched, crop_latent, first_steps, None, False, frame=capture["x0"], box=box)
         crop = as_chw(decode(self.vae, result), device).clamp(0, 1)
         image, alpha = paste(source, crop, box, core, scale)
         return image.movedim(1, -1), alpha[0], record
