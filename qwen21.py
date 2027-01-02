@@ -41,6 +41,22 @@ def encode(clip, vae, prompt, negative_prompt, images):
     return positive, negative
 
 
+def release_run():
+    """Free what a finished sampling run leaves on the GPU, as ComfyUI does when a node ends.
+
+    ComfyUI keeps a run's allocation graph (its whole VRAM workspace) and prefix K/V cache until the
+    node returns. This node samples more than once, so without this they stay through the VAE decodes
+    and add up over the runs. Imported here: the Krea node also loads on a ComfyUI without them."""
+    import comfy.memory_management
+    if getattr(comfy.memory_management, "aimdo_enabled", False):
+        import comfy.model_prefetch
+        comfy.model_prefetch.cleanup_prefetch_queues()
+        comfy.model_management.reset_cast_buffers()
+    cleanup_ephemeral_models = getattr(comfy.model_management, "cleanup_ephemeral_models", None)  # ComfyUI 0.48+
+    if cleanup_ephemeral_models is not None:
+        cleanup_ephemeral_models()
+
+
 def cropped_reference(conditioning, box):
     """`conditioning` with its first reference latent (the picture being edited) cut to `box`. The
     text part is kept: it was encoded with the whole picture, which the prompt was written about."""
@@ -177,10 +193,12 @@ class QwenRun:
             comfy.sample.prepare_empty_noise(latent)
         # a copy: KSampler.sample can write into the schedule it is given
         sigmas = None if self.sigmas is None else self.sigmas.clone()
-        return comfy.sample.sample(
+        result = comfy.sample.sample(
             self.model, noise, self.steps, self.cfg, self.sampler_name, self.scheduler, positive, negative, latent,
             denoise=1.0, disable_noise=not add_noise, start_step=start, last_step=last, force_full_denoise=last is None,
             sigmas=sigmas, callback=callback, disable_pbar=False, seed=self.seed)
+        release_run()
+        return result
 
     def no_mask(self):
         return torch.zeros(1, self.height, self.width)
